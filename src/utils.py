@@ -1,9 +1,16 @@
 import inspect
 from typing import Any
+from pathlib import Path
 
+import pandas as pd
 import torch
 
 from . import model
+from .truth import EmergeDataset, frequency_tempered_weights
+
+
+TRAIN_BATCH_SIZE = 1024
+VAL_BATCH_SIZE = 4096
 
 
 def _resolve_module_class(name: str) -> type[torch.nn.Module]:
@@ -83,3 +90,49 @@ def get_device() -> torch.device:
         else "mps" if torch.backends.mps.is_available()
         else "cpu"
     )
+
+def load_model(
+    checkpoint_path: str | Path
+) -> tuple[model.ConvModelFramework, dict[str, Any]]:
+    device = get_device()
+
+    checkpoint = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=False
+    )
+
+    model = model_from_checkpoint(checkpoint)
+    model.to(device)
+
+    return model, checkpoint
+
+def train_val_loaders(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    alpha: float,
+    seed: int
+) -> tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader]:
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    train_loss_wt = frequency_tempered_weights(
+        train_df["mle"],
+        power=alpha
+    )
+    train_data = EmergeDataset(
+        df=train_df,
+        loss_weights=train_loss_wt
+    )
+    val_data = EmergeDataset(df=val_df)
+    train_loader = torch.utils.data.DataLoader(
+        train_data,
+        batch_size=TRAIN_BATCH_SIZE,
+        shuffle=True,
+        generator=generator
+    )
+    val_loader = torch.utils.data.DataLoader(
+        val_data,
+        batch_size=VAL_BATCH_SIZE,
+        shuffle=False
+    )
+    return train_loader, val_loader

@@ -22,6 +22,7 @@ from . import utils
 
 
 ATTR_BATCH_SIZE = 4096
+DEEPLIFT_CONVERGENCE_ATOL = 1e-5
 DEFAULT_BASE_CHECKPOINT_PATH = Path(
     "data/"
     "eval_conv2-f1-32-k1-4-f2-128-k2-4-onehead-32-alpha-0.25.pt"
@@ -82,6 +83,12 @@ def get_attr_scores(
         baselines=baseline,
         custom_attribution_func=_hyp_contribs
     )
+    _check_deeplift_convergence(
+        deep_lift=deep_lift,
+        one_hot=one_hot,
+        baseline=baseline,
+        hyp_contribs=hyp_contribs
+    )
 
     return one_hot, hyp_contribs
 
@@ -102,6 +109,34 @@ def _hyp_contribs(
         hyp.append(multiplier - baseline_contrib)
 
     return tuple(hyp)
+
+def _check_deeplift_convergence(
+    deep_lift: DeepLift,
+    one_hot: torch.Tensor,
+    baseline: torch.Tensor,
+    hyp_contribs: torch.Tensor,
+    atol: float = DEEPLIFT_CONVERGENCE_ATOL
+) -> None:
+    # Captum cannot compute a meaningful completeness delta by summing all four
+    # hypothetical-base scores. Select the observed base at each position first,
+    # matching the contribution scores that TF-MoDISco constructs internally.
+    observed_contribs = one_hot * hyp_contribs
+    delta = deep_lift.compute_convergence_delta(
+        attributions=observed_contribs,
+        start_point=baseline,
+        end_point=one_hot
+    )
+    if not torch.isfinite(delta).all():
+        raise RuntimeError("DeepLIFT convergence delta contains non-finite values")
+
+    abs_delta = delta.abs()
+    failures = abs_delta > atol
+    if failures.any():
+        raise RuntimeError(
+            "DeepLIFT convergence delta exceeded "
+            f"{atol:g} for {int(failures.sum().item())} of {delta.numel()} "
+            f"examples (max absolute delta {abs_delta.max().item():.6g})"
+        )
 
 def calc_padded_ohe(ohe: torch.Tensor, size: int) -> np.ndarray:
     return (
@@ -167,7 +202,6 @@ def do_modisco(
         initial_flank_to_add=0,
         final_flank_to_add=0,
         max_seqlets_per_metacluster=max_seqlets,
-        min_overlap_while_sliding=1.0,
         nearest_neighbors_to_compute=100,
         n_leiden_runs=2,
         verbose=True
@@ -278,31 +312,6 @@ def attr_one(
     )
     return pos_clusts, neg_clusts
 
-def _get_reference_mu(
-    cnn: torch.nn.Module,
-    sequence_length: int = 10
-) -> float:
-    cnn.eval()
-
-    parameter = next(cnn.parameters())
-    baseline = torch.full(
-        (1, 4, sequence_length),
-        0.25,
-        device=parameter.device,
-        dtype=parameter.dtype
-    )
-    attr_model = AttrModel(cnn, output_name="mu")
-
-    with torch.inference_mode():
-        reference_mu = attr_model(baseline).item()
-
-    if not np.isfinite(reference_mu) or reference_mu <= 1e-8:
-        raise ValueError(
-            f"Ref mu too small for normalization: {reference_mu}"
-        )
-
-    return reference_mu
-
 def attr_kfolds(
     base_checkpoint_path: str | Path,
     base_out_path: str | Path | None = None,
@@ -335,7 +344,7 @@ def attr_kfolds(
         n_splits=n_splits
     )
     ohe: torch.Tensor | None = None
-    normalized_hyp: torch.Tensor | None = None
+    hyp_contribs: torch.Tensor | None = None
     attributed = torch.zeros(len(screen_df), dtype=torch.bool)
 
     checkpoint_paths = fold_checkpoint_paths(
@@ -348,10 +357,6 @@ def attr_kfolds(
         strict=True
     ):
         cnn, checkpoint = utils.load_model(checkpoint_path)
-        reference_mu = _get_reference_mu(
-            cnn,
-            sequence_length=sequence_length
-        )
         val_loader = torch.utils.data.DataLoader(
             EmergeDataset(val_df),
             batch_size=ATTR_BATCH_SIZE,
@@ -381,7 +386,7 @@ def attr_kfolds(
                     attribution_shape,
                     dtype=fold_ohe.dtype
                 )
-                normalized_hyp = torch.zeros(
+                hyp_contribs = torch.zeros(
                     attribution_shape,
                     dtype=fold_hyp.dtype
                 )
@@ -393,7 +398,7 @@ def attr_kfolds(
                 )
 
             ohe[batch_indices] = fold_ohe
-            normalized_hyp[batch_indices] = fold_hyp / reference_mu
+            hyp_contribs[batch_indices] = fold_hyp
             attributed[batch_indices] = True
             offset = batch_end
 
@@ -404,7 +409,7 @@ def attr_kfolds(
 
         del cnn, checkpoint
 
-    if ohe is None or normalized_hyp is None:
+    if ohe is None or hyp_contribs is None:
         raise RuntimeError("No fold attributions were computed")
     if not attributed.all():
         missing = int((~attributed).sum().item())
@@ -414,7 +419,7 @@ def attr_kfolds(
 
     pos_patterns, neg_patterns = do_modisco(
         ohe=ohe,
-        hyp_contribs=normalized_hyp,
+        hyp_contribs=hyp_contribs,
         outpath=base_out_path
     )
     pos_clusts = process_modisco_patterns(

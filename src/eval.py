@@ -1,8 +1,8 @@
-from pathlib import Path
-from typing import Any
-
 import torch
 from torch.utils.data import DataLoader
+from pathlib import Path
+from typing import Any
+from pprint import pprint
 import pandas as pd
 from sklearn.metrics import (
     roc_auc_score,
@@ -15,34 +15,18 @@ from sklearn.metrics import (
     mean_absolute_error,
     root_mean_squared_error
 )
-
-from .truth import EmergeDataset, EmergeCNNPaths, load_train_val, DATA_DIR
-from .truth import SPLITS_SEED
+from .truth import (
+    EmergeDataset,
+    EmergeCNNPaths,
+    load_train_val,
+    load_test,
+    SPLITS_SEED
+)
+from .paths import DATA_DIR
 from .model import ConvModelFramework
 from .losses import betabinom_logprob
-from .utils import model_from_checkpoint
+from .utils import load_model
 
-
-def load_model(
-    checkpoint_path: str | Path
-) -> tuple[ConvModelFramework, dict[str, Any]]:
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
-
-    checkpoint = torch.load(
-        checkpoint_path,
-        map_location="cpu",
-        weights_only=False
-    )
-
-    model = model_from_checkpoint(checkpoint)
-    model.to(device)
-
-    return model, checkpoint
 
 def append_model_preds(
     model: ConvModelFramework,
@@ -82,10 +66,10 @@ def append_model_preds(
     val_df["pred_regressor"] = continuous_editing
 
 def _get_val(
-    path: EmergeCNNPaths,
+    paths: EmergeCNNPaths,
     splits_seed: int = SPLITS_SEED
 ) -> tuple[pd.DataFrame, torch.utils.data.DataLoader]:
-    _, val_df = load_train_val(path, seed=splits_seed)
+    _, val_df = load_train_val(paths, seed=splits_seed)
     val_loader = DataLoader(
         EmergeDataset(val_df),
         batch_size=4096,
@@ -93,20 +77,36 @@ def _get_val(
     )
     return val_df, val_loader
 
+def _get_test(
+    paths: EmergeCNNPaths,
+    splits_seed: int = SPLITS_SEED
+) -> tuple[pd.DataFrame, torch.utils.data.DataLoader]:
+    test_df = load_test(paths, seed=splits_seed)
+    test_loader = DataLoader(
+        EmergeDataset(test_df),
+        batch_size=4096,
+        shuffle=False
+    )
+    return test_df, test_loader
+
 def _append_editing_class(val_df: pd.DataFrame) -> None:
     val_df["editing_status"] = val_df["k"] > 0
 
 def eval_model(
     model: ConvModelFramework,
     model_config: dict[str, Any],
+    test_mode: bool = False,
     screen_name: str = "r255x",
     splits_seed: int = SPLITS_SEED
 ) -> dict[str, Any]:
     device = next(model.parameters()).device
     model.eval()
 
-    path = EmergeCNNPaths(screen_name=screen_name)
-    val_df, val_loader = _get_val(path=path, splits_seed=splits_seed)
+    paths = EmergeCNNPaths(screen_name=screen_name)
+    if test_mode:
+        val_df, val_loader = _get_test(paths=paths, splits_seed=splits_seed)
+    else:
+        val_df, val_loader = _get_val(paths=paths, splits_seed=splits_seed)
 
     append_model_preds(
         model=model,
@@ -163,7 +163,7 @@ if __name__ == "__main__":
     statistics = eval_main(
         checkpoint_path = (
             f"{DATA_DIR}/"
-            f"twoconv_sharedhidden_model_k13_k24_f116_f264_h32_ckpt.pt"
+            f"conv2-f1-32-k1-4-f2-128-k2-4-onehead-32-alpha-0.25.pt"
         )
     )
-    print(statistics)
+    pprint(statistics)

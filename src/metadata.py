@@ -71,7 +71,7 @@ def get_training_config(
     max_epochs: int,
     patience: int,
     min_delta: float,
-    tail_weight_power: float,
+    alpha: float,
 ) -> dict[str, Any]:
     return {
         "seed": seed,
@@ -86,7 +86,7 @@ def get_training_config(
         "max_epochs": max_epochs,
         "patience": patience,
         "min_delta": min_delta,
-        "tail_weight_power": tail_weight_power,
+        "alpha": alpha,
         "editing_stratum_upper_bounds": list(EDITING_STRATUM_UPPER_BOUNDS),
     }
 

@@ -1,7 +1,12 @@
+import copy
+import math
 import multiprocessing
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any, TypeVar
 
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -11,50 +16,35 @@ from .truth import (
     EmergeCNNPaths,
     EmergeDataset,
     frequency_tempered_weights,
-    load_train_val,
-    set_seed
+    load_stratified_kfold,
+    set_seed,
+    SPLITS_SEED
 )
 from .model import ConvModelFramework, ModelSpec, build_model
 from .metadata import get_model_config, get_training_config, get_data_config
+from .utils import get_device, train_val_loaders
 
 
 TRAIN_BATCH_SIZE = 1024
 VAL_BATCH_SIZE = 4096
+TrainingResult = TypeVar("TrainingResult")
 
 
 def _configure_training_worker(progress_lock) -> None:
     tqdm.set_lock(progress_lock)
 
-def _train_spec(
-    spec: ModelSpec,
-    checkpoint_path: Path,
-    tail_weight_power: float,
-    agent_id: int
-) -> int:
-    label = f"agent {agent_id}"
-    tqdm.write(f"[{label}] starting {spec.preset_id}")
-    set_seed()
-    training_history = train_model(
-        model=build_model(spec=spec),
-        checkpoint_path=checkpoint_path,
-        tail_weight_power=tail_weight_power,
-        progress_label=label,
-        progress_position=agent_id - 1
-    )
-    tqdm.write(
-        f"[{label}] finished {spec.preset_id} "
-        f"after {len(training_history)} epochs"
-    )
-    return len(training_history)
-
-def _train_specs_in_subprocesses(
-    specs: list[ModelSpec],
-    checkpoint_paths: list[Path],
-    tail_weight_power: float,
-    max_workers: int
-) -> list[int]:
+def _validate_max_workers(max_workers: int) -> None:
     if max_workers < 1:
         raise ValueError("max_workers must be positive")
+
+def _run_training_jobs_in_subprocesses(
+    worker: Callable[..., TrainingResult],
+    jobs: Sequence[tuple[Any, ...]],
+    max_workers: int
+) -> list[TrainingResult]:
+    _validate_max_workers(max_workers)
+    if not jobs:
+        return []
 
     context = multiprocessing.get_context("spawn")
     progress_lock = context.RLock()
@@ -65,19 +55,57 @@ def _train_specs_in_subprocesses(
         initargs=(progress_lock,)
     ) as executor:
         futures = [
-            executor.submit(
-                _train_spec,
-                spec,
-                checkpoint_path,
-                tail_weight_power,
-                agent_id
-            )
-            for agent_id, (spec, checkpoint_path) in enumerate(
-                zip(specs, checkpoint_paths),
-                start=1
-            )
+            executor.submit(worker, *job, agent_id)
+            for agent_id, job in enumerate(jobs, start=1)
         ]
         return [future.result() for future in futures]
+
+def _train_spec(
+    spec: ModelSpec,
+    checkpoint_path: Path,
+    alpha: float,
+    agent_id: int
+) -> int:
+    label = f"agent {agent_id}"
+    tqdm.write(f"[{label}] starting {spec.preset_id}")
+    set_seed()
+    training_history = train_model(
+        model=build_model(spec=spec),
+        checkpoint_path=checkpoint_path,
+        alpha=alpha,
+        progress_label=label,
+        progress_position=agent_id - 1
+    )
+    tqdm.write(
+        f"[{label}] finished {spec.preset_id} "
+        f"after {len(training_history)} epochs"
+    )
+    return len(training_history)
+
+def train_specs_in_subprocesses(
+    specs: list[ModelSpec],
+    checkpoint_paths: list[Path],
+    alphas: list[float],
+    max_workers: int
+) -> list[int]:
+    if not (len(specs) == len(checkpoint_paths) == len(alphas)):
+        raise ValueError(
+            "specs, checkpoint_paths, and alphas must have equal lengths"
+        )
+    if any(
+        not math.isfinite(alpha) or not 0 <= alpha <= 1
+        for alpha in alphas
+    ):
+        raise ValueError("alpha values must be finite and between 0 and 1")
+    if len(set(checkpoint_paths)) != len(checkpoint_paths):
+        raise ValueError("checkpoint_paths must be unique")
+
+    jobs = list(zip(specs, checkpoint_paths, alphas, strict=True))
+    return _run_training_jobs_in_subprocesses(
+        worker=_train_spec,
+        jobs=jobs,
+        max_workers=max_workers
+    )
 
 
 def check_finite_gradients(model: torch.nn.Module) -> None:
@@ -103,7 +131,8 @@ def train_one_epoch(
     progress_position: int = 0
 ) -> float:
     model.train()
-    losses = []
+    loss_total = 0.0
+    loss_normalizer_total = 0.0
 
     device = next(model.parameters()).device
     progress = tqdm(
@@ -148,18 +177,15 @@ def train_one_epoch(
             if loss_weight is not None
             else batch["sequence"].shape[0]
         )
-        losses.append({
-            "loss": loss.item() * loss_normalizer,
-            "length": loss_normalizer
-        })
-        progress.set_postfix(loss=f"{loss.item():.4f}")
+        loss_total += loss.item() * loss_normalizer
+        loss_normalizer_total += loss_normalizer
+        progress.set_postfix(
+            loss=f"{loss_total / loss_normalizer_total:.4f}"
+        )
 
         if max_batches is not None and step >= max_batches:
             break
-    return (
-        sum(item["loss"] for item in losses)
-        / sum(item["length"] for item in losses)
-    )
+    return loss_total / loss_normalizer_total
 
 def val_one_epoch(
     model: torch.nn.Module,
@@ -169,7 +195,8 @@ def val_one_epoch(
     progress_position: int = 0
 ) -> float:
     model.eval()
-    losses = []
+    loss_total = 0.0
+    example_total = 0
 
     device = next(model.parameters()).device
     progress = tqdm(
@@ -203,16 +230,12 @@ def val_one_epoch(
                     f"Non-finite validation loss: {loss.item()}"
                 )
 
-            losses.append({
-                "loss": loss.item() * batch["sequence"].shape[0],
-                "length": batch["sequence"].shape[0]
-            })
-            progress.set_postfix(loss=f"{loss.item():.4f}")
+            batch_size = batch["sequence"].shape[0]
+            loss_total += loss.item() * batch_size
+            example_total += batch_size
+            progress.set_postfix(loss=f"{loss_total / example_total:.4f}")
 
-    return (
-        sum(item["loss"] for item in losses)
-        / sum(item["length"] for item in losses)
-    )
+    return loss_total / example_total
 
 def fit_model(
     model: torch.nn.Module,
@@ -220,12 +243,12 @@ def fit_model(
     train_loader: torch.utils.data.DataLoader,
     val_loader: torch.utils.data.DataLoader,
     optimizer: torch.optim.Optimizer,
+    alpha: float,
     seed: int = 42,
     max_epochs: int = 1000,
     checkpoint_path: str = "data/best_model.pt",
     patience: int = 5,
     min_delta: float = 1e-4,
-    tail_weight_power: float = 0.0,
     verbose: bool = True,
     progress_label: str | None = None,
     progress_position: int = 0
@@ -277,7 +300,7 @@ def fit_model(
                     max_epochs=max_epochs,
                     patience=patience,
                     min_delta=min_delta,
-                    tail_weight_power=tail_weight_power,
+                    alpha=alpha,
                 ),
                 "data_config": get_data_config(
                     paths=paths,
@@ -312,59 +335,32 @@ def fit_model(
 
     return history
 
-def train_model(
+def _train_model_on_split(
     model: ConvModelFramework,
-    checkpoint_path: str,
-    max_epochs: int = 10000,
-    patience: int = 5,
-    min_delta: float = 1e-4,
-    seed: int = 42,
-    tail_weight_power: float = 0.25
-    verbose: bool = True,
-    progress_label: str | None = None,
-    progress_position: int = 0
+    paths: EmergeCNNPaths,
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    checkpoint_path: str | Path,
+    alpha: float,
+    max_epochs: int,
+    patience: int,
+    min_delta: float,
+    seed: int,
+    verbose: bool,
+    progress_label: str | None,
+    progress_position: int
 ) -> list[dict]:
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
-
-    paths = EmergeCNNPaths(screen_name="r255x")
-    train_df, val_df = load_train_val(paths, seed=seed)
-
-    generator = torch.Generator()
-    generator.manual_seed(seed)
-    train_loss_weights = frequency_tempered_weights(
-        train_df["mle"],
-        power=tail_weight_power
-    )
-    train_data = EmergeDataset(
-        df=train_df,
-        loss_weights=train_loss_weights
-    )
-    val_data = EmergeDataset(df=val_df)
-    train_loader = torch.utils.data.DataLoader(
-        train_data,
-        batch_size=TRAIN_BATCH_SIZE,
-        shuffle=True,
-        generator=generator
-    )
-    val_loader = torch.utils.data.DataLoader(
-        val_data,
-        batch_size=VAL_BATCH_SIZE,
-        shuffle=False
+    train_loader, val_loader = train_val_loaders(
+        train_df=train_df,
+        val_df=val_df,
+        alpha=alpha,
+        seed=seed
     )
 
-    model.to(device)
+    model.to(get_device())
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=1e-3
-    )
-
-    training_history = fit_model(
+    return fit_model(
         model=model,
         paths=paths,
         train_loader=train_loader,
@@ -375,10 +371,140 @@ def train_model(
         checkpoint_path=checkpoint_path,
         patience=patience,
         min_delta=min_delta,
-        tail_weight_power=tail_weight_power,
+        alpha=alpha,
         verbose=verbose,
         progress_label=progress_label,
         progress_position=progress_position
     )
 
-    return training_history
+def train_model(
+    model: ConvModelFramework,
+    checkpoint_path: str | Path,
+    alpha: float,
+    max_epochs: int = 10000,
+    patience: int = 5,
+    min_delta: float = 1e-4,
+    seed: int = 42,
+    verbose: bool = True,
+    progress_label: str | None = None,
+    progress_position: int = 0
+) -> list[dict]:
+    paths = EmergeCNNPaths(screen_name="r255x")
+    train_df, val_df = train_val_loaders(paths, seed=seed)
+    return _train_model_on_split(
+        model=model,
+        paths=paths,
+        train_df=train_df,
+        val_df=val_df,
+        checkpoint_path=checkpoint_path,
+        alpha=alpha,
+        max_epochs=max_epochs,
+        patience=patience,
+        min_delta=min_delta,
+        seed=seed,
+        verbose=verbose,
+        progress_label=progress_label,
+        progress_position=progress_position
+    )
+
+def _train_fold(
+    model: ConvModelFramework,
+    paths: EmergeCNNPaths,
+    checkpoint_path: Path,
+    fold_number: int,
+    n_splits: int,
+    splits_seed: int,
+    alpha: float,
+    max_epochs: int,
+    patience: int,
+    min_delta: float,
+    seed: int,
+    verbose: bool,
+    agent_id: int
+) -> list[dict]:
+    label = f"agent {agent_id}"
+    tqdm.write(f"[{label}] starting fold {fold_number}")
+    set_seed(seed)
+    model = copy.deepcopy(model)
+    train_df, val_df = load_stratified_kfold(
+        paths=paths,
+        fold_number=fold_number,
+        n_splits=n_splits,
+        splits_seed=splits_seed
+    )
+    history = _train_model_on_split(
+        model=model,
+        paths=paths,
+        train_df=train_df,
+        val_df=val_df,
+        checkpoint_path=checkpoint_path,
+        alpha=alpha,
+        max_epochs=max_epochs,
+        patience=patience,
+        min_delta=min_delta,
+        seed=seed,
+        verbose=verbose,
+        progress_label=label,
+        progress_position=agent_id - 1
+    )
+    tqdm.write(
+        f"[{label}] finished fold {fold_number} after {len(history)} epochs"
+    )
+    return history
+
+def fold_checkpoint_paths(
+    checkpoint_path: str | Path,
+    n_splits: int
+) -> list[Path]:
+    path = Path(checkpoint_path)
+    return [
+        path.with_name(f"{path.stem}-fold-{fold_number}{path.suffix}")
+        for fold_number in range(1, n_splits + 1)
+    ]
+
+def train_kfolds(
+    model: ConvModelFramework,
+    checkpoint_path: str | Path,
+    alpha: float,
+    n_splits: int = 10,
+    max_epochs: int = 10000,
+    patience: int = 5,
+    min_delta: float = 1e-4,
+    seed: int = 42,
+    verbose: bool = True,
+    max_workers: int = 5
+) -> list[list[dict]]:
+    _validate_max_workers(max_workers)
+    if n_splits < 2:
+        raise ValueError("n_splits must be at least 2")
+    if not math.isfinite(alpha) or not 0 <= alpha <= 1:
+        raise ValueError("alpha must be finite and between 0 and 1")
+
+    worker_model = copy.deepcopy(model).cpu()
+    paths = EmergeCNNPaths(screen_name="r255x")
+    checkpoint_paths = fold_checkpoint_paths(checkpoint_path, n_splits)
+    jobs = [
+        (
+            worker_model,
+            paths,
+            fold_checkpoint_path,
+            fold_number,
+            n_splits,
+            SPLITS_SEED,
+            alpha,
+            max_epochs,
+            patience,
+            min_delta,
+            seed,
+            verbose
+        )
+        for fold_number, fold_checkpoint_path in enumerate(
+            checkpoint_paths,
+            start=1
+        )
+    ]
+    return _run_training_jobs_in_subprocesses(
+        worker=_train_fold,
+        jobs=jobs,
+        max_workers=max_workers
+    )

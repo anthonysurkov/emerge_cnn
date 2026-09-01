@@ -2,10 +2,11 @@ import pandas as pd
 import numpy as np
 import torch
 import random
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from sklearn.model_selection import train_test_split
-from sklearn.model_selection import KFold
+from sklearn.model_selection import StratifiedKFold
 
 from .paths import DATA_DIR
 
@@ -204,18 +205,53 @@ def frequency_tempered_weights(
     weights /= weights.mean()
     return weights.astype(np.float32)
 
-def stratified_kfolds(n_splits: int, splits_seed: int = SPLITS_SEED):
-    strata = editing_strata(df["mle"])
-    kfold = StratifiedKFold(
+def _load_stratified_fold_indices(
+    paths: EmergeCNNPaths,
+    n_splits: int,
+    splits_seed: int = SPLITS_SEED
+) -> tuple[pd.DataFrame, Iterator[tuple[np.ndarray, np.ndarray]]]:
+    df = pd.read_csv(paths.screen_path, usecols=["5to3", "n", "k", "mle"])
+    splitter = StratifiedKFold(
         n_splits=n_splits,
         shuffle=True,
         random_state=splits_seed
     )
-    k_train_vals: list[tuple[EmergeDataset, EmergeDataset]]
-    for fold, (train_idx, val_idx) in enumerate(kfold.split(df, strata)):
-        train_df = df.iloc[train_idx]
-        val_df = df.iloc[val_idx]
-        train_dataset = EmergeDataset(train_df)
-        val_dataset = EmergeDataset(val_df)
-        k_train_vals.append(train_dataset, val_dataset)
-    return k_train_vals
+    return df, splitter.split(df, editing_strata(df["mle"]))
+
+def load_stratified_kfolds(
+    paths: EmergeCNNPaths,
+    n_splits: int,
+    splits_seed: int = SPLITS_SEED
+) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
+    df, fold_indices = _load_stratified_fold_indices(
+        paths=paths,
+        n_splits=n_splits,
+        splits_seed=splits_seed
+    )
+    return [
+        (df.iloc[train_idx], df.iloc[val_idx])
+        for train_idx, val_idx in fold_indices
+    ]
+
+def load_stratified_kfold(
+    paths: EmergeCNNPaths,
+    fold_number: int,
+    n_splits: int,
+    splits_seed: int = SPLITS_SEED
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    if not 1 <= fold_number <= n_splits:
+        raise ValueError("fold_number must be between 1 and n_splits")
+
+    df, fold_indices = _load_stratified_fold_indices(
+        paths=paths,
+        n_splits=n_splits,
+        splits_seed=splits_seed
+    )
+    for current_fold, (train_idx, val_idx) in enumerate(
+        fold_indices,
+        start=1
+    ):
+        if current_fold == fold_number:
+            return df.iloc[train_idx], df.iloc[val_idx]
+
+    raise RuntimeError(f"failed to construct fold {fold_number}")

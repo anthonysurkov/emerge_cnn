@@ -159,3 +159,16 @@ def scanconfig_conv2_sharedmlp(
         for f1, k1, f2, k2, h
         in product(f1_range, k1_range, f2_range, k2_range, h_range)
     ]
+
+def scanconfig_conv2_onehead(
+    f1_range: list[int],
+    k1_range: list[int],
+    f2_range: list[int],
+    k2_range: list[int],
+    h_range: list[int]
+) -> list[ModelSpec]:
+    return [
+        config_conv2_onehead(f1, k1, f2, k2, h)
+        for f1, k1, f2, k2, h
+        in product(f1_range, k1_range, f2_range, k2_range, h_range)
+    ]

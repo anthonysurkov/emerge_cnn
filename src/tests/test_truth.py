@@ -7,7 +7,12 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from src.truth import editing_strata, frequency_tempered_weights, make_splits
+from src.truth import (
+    editing_strata,
+    frequency_tempered_weights,
+    load_stratified_kfolds,
+    make_splits,
+)
 
 
 class FrequencyTemperedWeightTests(unittest.TestCase):
@@ -82,6 +87,34 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(set(split_inputs[0].index), {0, 1})
         self.assertEqual(set(split_inputs[2].index), {2, 3})
         self.assertIn(0, split_inputs[0].index)
+
+    def test_load_stratified_kfolds_covers_each_row_once_in_validation(self):
+        mle = [0.0, 0.0, 0.01, 0.01, 0.05, 0.05,
+               0.30, 0.30, 0.50, 0.50, 0.80, 0.80]
+        df = pd.DataFrame({
+            "5to3": ["ACGT"] * len(mle),
+            "n": [10] * len(mle),
+            "k": [round(value * 10) for value in mle],
+            "mle": mle,
+        })
+
+        with TemporaryDirectory() as temp_dir:
+            screen_path = Path(temp_dir) / "screen.csv"
+            df.to_csv(screen_path, index=False)
+            paths = SimpleNamespace(screen_path=screen_path)
+            folds = load_stratified_kfolds(
+                paths=paths,
+                n_splits=2,
+                splits_seed=7
+            )
+
+        self.assertEqual(len(folds), 2)
+        validation_indices = []
+        for train_df, val_df in folds:
+            self.assertFalse(set(train_df.index) & set(val_df.index))
+            self.assertEqual(set(editing_strata(val_df["mle"])), set(range(6)))
+            validation_indices.extend(val_df.index)
+        self.assertEqual(sorted(validation_indices), list(range(len(df))))
 
 
 if __name__ == "__main__":
