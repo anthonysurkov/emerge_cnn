@@ -170,7 +170,10 @@ def eval_model(
         "recall": recall_score(class_y_true, class_y_pred, zero_division=0)
     })
 
-def eval_main(checkpoint_path: str) -> dict[str, Any]:
+def eval_main(
+    checkpoint_path: str,
+    test_mode: bool = False
+) -> dict[str, Any]:
     checkpoint_path = Path(checkpoint_path)
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
@@ -181,6 +184,7 @@ def eval_main(checkpoint_path: str) -> dict[str, Any]:
     return eval_model(
         model=model,
         model_config=metadata["model_config"],
+        test_mode=test_mode,
         screen_name=data_config.get("screen_name", "r255x"),
         splits_seed=data_config.get("split_seed", SPLITS_SEED)
     )
