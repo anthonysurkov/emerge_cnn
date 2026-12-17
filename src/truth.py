@@ -143,6 +143,23 @@ def make_splits(
     pd.Series(val_idx, name="idx").to_csv(paths.val_path, index=False)
     pd.Series(test_idx, name="idx").to_csv(paths.test_path, index=False)
 
+def load_split_indices(
+    paths: EmergeCNNPaths,
+    *,
+    frame: pd.DataFrame | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return fixed train, validation, and test positions in the original screen CSV."""
+    if not splits_exist(paths):
+        if frame is None:
+            frame = pd.read_csv(paths.screen_path, usecols=["k", "mle"])
+        make_splits(frame, paths)
+
+    train_index, val_index, test_index = (
+        pd.read_csv(path, usecols=["idx"])["idx"].to_numpy()
+        for path in (paths.train_path, paths.val_path, paths.test_path)
+    )
+    return train_index, val_index, test_index
+
 def load_train_val(
     paths: EmergeCNNPaths,
     seed: int = 42,
@@ -165,7 +182,12 @@ def load_test(
 ) -> pd.DataFrame:
     df = pd.read_csv(paths.screen_path, usecols=["5to3", "n", "k", "mle"])
     if not splits_exist(paths) or force_regenerate:
-        make_splits(df, paths, seed=seed, force_regenerate=force_regenerate)
+        make_splits(
+            df,
+            paths,
+            splits_seed=seed,
+            force_regenerate=force_regenerate
+        )
 
     test_idx = pd.read_csv(paths.test_path)["idx"]
     test_df = df.loc[test_idx]

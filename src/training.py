@@ -17,6 +17,7 @@ from .truth import (
     EmergeDataset,
     frequency_tempered_weights,
     load_stratified_kfold,
+    load_train_val,
     set_seed,
     SPLITS_SEED
 )
@@ -24,6 +25,9 @@ from .model_blocks import ConvModelFramework
 from .model_presets import ModelSpec, build_model
 from .metadata import get_model_config, get_training_config, get_data_config
 from .utils import get_device, train_val_loaders
+from .truth import editing_strata
+
+from sklearn.model_selection import train_test_split
 
 
 TRAIN_BATCH_SIZE = 1024
@@ -391,7 +395,7 @@ def train_model(
     progress_position: int = 0
 ) -> list[dict]:
     paths = EmergeCNNPaths(screen_name="e198k_ad1")
-    train_df, val_df = train_val_loaders(paths, seed=seed)
+    train_df, val_df = load_train_val(paths, seed=seed)
     return _train_model_on_split(
         model=model,
         paths=paths,
@@ -427,11 +431,17 @@ def _train_fold(
     tqdm.write(f"[{label}] starting fold {fold_number}")
     set_seed(seed)
     model = copy.deepcopy(model)
-    train_df, val_df = load_stratified_kfold(
+    train_df, test_df = load_stratified_kfold(
         paths=paths,
         fold_number=fold_number,
         n_splits=n_splits,
         splits_seed=splits_seed
+    )
+    train_df, val_df = train_test_split(
+        train_df,
+        test_size=1/9,
+        stratify=editing_strata(train_df["mle"]),
+        random_state=seed
     )
     history = _train_model_on_split(
         model=model,
@@ -482,7 +492,7 @@ def train_kfolds(
         raise ValueError("alpha must be finite and between 0 and 1")
 
     worker_model = copy.deepcopy(model).cpu()
-    paths = EmergeCNNPaths(screen_name="e198k_ad1")
+    paths = EmergeCNNPaths(screen_name="r255x")
     checkpoint_paths = fold_checkpoint_paths(checkpoint_path, n_splits)
     jobs = [
         (
@@ -504,6 +514,9 @@ def train_kfolds(
             start=1
         )
     ]
+    if max_workers == 1:
+        return [_train_fold(*job, agent_id=1) for job in jobs]
+
     return _run_training_jobs_in_subprocesses(
         worker=_train_fold,
         jobs=jobs,

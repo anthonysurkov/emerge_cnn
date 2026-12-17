@@ -1,4 +1,5 @@
 import inspect
+import os
 from typing import Any
 from pathlib import Path
 
@@ -109,6 +110,10 @@ def model_from_checkpoint(
     return cnn
 
 def get_device() -> torch.device:
+    override = os.environ.get("CNN_DEVICE")
+    if override:
+        return torch.device(override)
+
     return torch.device(
         "cuda" if torch.cuda.is_available()
         else "mps" if torch.backends.mps.is_available()

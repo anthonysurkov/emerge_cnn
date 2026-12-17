@@ -188,10 +188,12 @@ def eval_main(checkpoint_path: str) -> dict[str, Any]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt-path", required=True, type=str)
+    parser.add_argument("--test", action="store_true", default=False)
     args = parser.parse_args()
     if not Path(args.ckpt_path).exists():
         raise ValueError("not a valid path")
     statistics = eval_main(
-        checkpoint_path = args.ckpt_path
+        checkpoint_path = args.ckpt_path,
+        test_mode = args.test
     )
     pprint(statistics)
