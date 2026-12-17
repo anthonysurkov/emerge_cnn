@@ -20,7 +20,8 @@ from .truth import (
     set_seed,
     SPLITS_SEED
 )
-from .model import ConvModelFramework, ModelSpec, build_model
+from .model_blocks import ConvModelFramework
+from .model_presets import ModelSpec, build_model
 from .metadata import get_model_config, get_training_config, get_data_config
 from .utils import get_device, train_val_loaders
 
@@ -389,7 +390,7 @@ def train_model(
     progress_label: str | None = None,
     progress_position: int = 0
 ) -> list[dict]:
-    paths = EmergeCNNPaths(screen_name="r255x")
+    paths = EmergeCNNPaths(screen_name="e198k_ad1")
     train_df, val_df = train_val_loaders(paths, seed=seed)
     return _train_model_on_split(
         model=model,
@@ -481,7 +482,7 @@ def train_kfolds(
         raise ValueError("alpha must be finite and between 0 and 1")
 
     worker_model = copy.deepcopy(model).cpu()
-    paths = EmergeCNNPaths(screen_name="r255x")
+    paths = EmergeCNNPaths(screen_name="e198k_ad1")
     checkpoint_paths = fold_checkpoint_paths(checkpoint_path, n_splits)
     jobs = [
         (

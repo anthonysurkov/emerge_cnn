@@ -4,7 +4,7 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 
-from .blocks import ConvStack
+from .model_blocks import ConvStack
 from .truth import (
     EDITING_STRATUM_UPPER_BOUNDS,
     EmergeCNNPaths,

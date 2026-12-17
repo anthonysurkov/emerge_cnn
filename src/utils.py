@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from . import model
+from . import model_blocks as model
 from .truth import EmergeDataset, frequency_tempered_weights
 
 
@@ -21,6 +21,44 @@ def _resolve_module_class(name: str) -> type[torch.nn.Module]:
 
     return cls
 
+def _upgrade_legacy_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
+    """Translate old convolution names without modifying the saved checkpoint."""
+    config = checkpoint["metadata"]["model_config"]
+    legacy_layers = {
+        "OneLayerConv": ("layer",),
+        "TwoLayerConv": ("layer_one", "layer_two"),
+    }.get(config["conv_class"])
+    if legacy_layers is None:
+        return checkpoint
+
+    state_dict = checkpoint["model_state_dict"].copy()
+    layers = []
+    for index, name in enumerate(legacy_layers):
+        old_prefix = f"conv_block.{name}."
+        new_prefix = f"conv_block.convolutions.{index}."
+        weight = state_dict[old_prefix + "weight"]
+        if index == 0:
+            in_channels = weight.shape[1]
+        layers.append((weight.shape[0], weight.shape[2]))
+        for key in list(state_dict):
+            if key.startswith(old_prefix):
+                new_key = new_prefix + key[len(old_prefix):]
+                if new_key in state_dict:
+                    raise ValueError(f"Conflicting checkpoint parameter: {new_key}")
+                state_dict[new_key] = state_dict.pop(key)
+
+    config = {
+        **config,
+        "conv_class": "ConvStack",
+        "convolution": {"in_channels": in_channels, "layers": layers},
+    }
+    return {
+        **checkpoint,
+        "metadata": {**checkpoint["metadata"], "model_config": config},
+        "model_state_dict": state_dict,
+    }
+
+
 def _get_model_blocks(checkpoint: dict[str, Any]) -> dict[str, Any]:
     config = checkpoint["metadata"]["model_config"]
     state_dict = checkpoint["model_state_dict"]
@@ -34,21 +72,6 @@ def _get_model_blocks(checkpoint: dict[str, Any]) -> dict[str, Any]:
         conv_kwargs = {
             "in_channels": convolution["in_channels"],
             "layers": tuple(map(tuple, convolution["layers"])),
-        }
-    elif config["conv_class"] == "OneLayerConv":
-        conv_weight = state_dict["conv_block.layer.weight"]
-        conv_kwargs = {
-            "num_filters": conv_weight.shape[0],
-            "kernel_size": conv_weight.shape[2],
-        }
-    elif config["conv_class"] == "TwoLayerConv":
-        layer_one = state_dict["conv_block.layer_one.weight"]
-        layer_two = state_dict["conv_block.layer_two.weight"]
-        conv_kwargs = {
-            "num_filters_layer_one": layer_one.shape[0],
-            "num_filters_layer_two": layer_two.shape[0],
-            "kernel_size_layer_one": layer_one.shape[2],
-            "kernel_size_layer_two": layer_two.shape[2],
         }
     else:
         raise TypeError(
@@ -72,6 +95,7 @@ def _get_model_blocks(checkpoint: dict[str, Any]) -> dict[str, Any]:
 def model_from_checkpoint(
     checkpoint: dict[str, Any]
 ) -> model.ConvModelFramework:
+    checkpoint = _upgrade_legacy_checkpoint(checkpoint)
     config = checkpoint["metadata"]["model_config"]
     model_class = _resolve_module_class(config["model_class"])
 

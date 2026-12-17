@@ -9,7 +9,7 @@ from captum.attr import DeepLift
 from modiscolite.io import save_hdf5
 from modiscolite.core import Seqlet, SeqletSet
 
-from . import model
+from . import model_blocks as model
 from .modisco import tfmodisco_forward_only
 from .truth import (
     EmergeDataset,

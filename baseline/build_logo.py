@@ -19,11 +19,7 @@ import pandas as pd
 from sklearn.linear_model import Ridge
 
 from .featurize import ALPHABET, build_design, encode
-
-
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CSV = ROOT / "r255x.csv"
-DEFAULT_OUTDIR = Path(__file__).resolve().parent / "results"
+from .paths import DEFAULT_CSV, RESULTS_DIR
 
 
 def aggregate_position_base(coef, blocks, length):
@@ -87,14 +83,14 @@ def _plot_logo(all_k, k1, length, outpath):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", default=str(DEFAULT_CSV))
-    parser.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
+    parser.add_argument("--outdir", help="output directory (default: baseline/results/<CSV stem>)")
     parser.add_argument("--kmax", type=int, default=6)
     parser.add_argument("--alpha", type=float, default=100.0,
                         help="regularization strength (the value the search selected)")
     parser.add_argument("--seq-column", default="5to3")
     args = parser.parse_args()
 
-    outdir = Path(args.outdir)
+    outdir = Path(args.outdir) if args.outdir else RESULTS_DIR / Path(args.csv).stem
     outdir.mkdir(parents=True, exist_ok=True)
 
     started = time.time()
