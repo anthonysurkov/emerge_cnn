@@ -1,4 +1,4 @@
-"""Forward-strand-only adapter for modisco-lite.
+"""Forward-strand-only adapter for modisco==2.5.2.
 
 modisco-lite treats a seqlet and its reverse complement as equivalent during
 neighbor search, fine-grained affinity calculation, and pattern alignment.

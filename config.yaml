@@ -1,4 +1,4 @@
 paths:
   data_dir: "/Users/green/home/work/adar/software/cnn/data"
-baseline:
-  dataset: "r255x"
+  cache_dir: "/Users/green/home/work/adar/software/cnn/data/cache"
+  ckpt_dir: "/Users/green/home/work/adar/software/cnn/data/ckpts"

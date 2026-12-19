@@ -1,0 +1,14 @@
+{
+  "penalty": "ridge",
+  "split_source": "provided",
+  "selected_alpha": 10.0,
+  "validation_weighted_r2": 0.5609946134642795,
+  "test_r2": 0.5187627078968122,
+  "test_weighted_r2": 0.5809376746129955,
+  "test_pearson": 0.7208016329413313,
+  "test_pearson_editable_tail": 0.7518613800017799,
+  "n_train": 711832,
+  "n_val": 88980,
+  "n_test": 88979,
+  "n_nonzero_coef": 29063
+}

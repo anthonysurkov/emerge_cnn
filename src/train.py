@@ -1,0 +1,341 @@
+from pathlib import Path
+from typing import Any
+from copy import deepcopy
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
+from multiprocessing import get_context
+
+import torch
+from tqdm import tqdm
+
+from .truth import make_loader, EMERGeDataset, Split
+from .model import build_model
+from .losses import calculate_betabinom_loss
+from .cache import (
+    save_ckpt,
+    dataset_uid,
+    generate_uid,
+    get_splits_uid,
+    save_splits
+)
+from .utils import set_seed, get_device
+from .paths import CKPT_DIR
+from .config import EMERGeModelHyperparams
+
+
+def check_finite_gradients(model: torch.nn.Module) -> None:
+    bad_params = []
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            continue
+        if not torch.isfinite(param.grad).all().item():
+            bad_params.append(name)
+    if bad_params:
+        names = ", ".join(bad_params)
+        raise FloatingPointError(
+            f"Non-finite gradients detected in: {names}"
+        )
+
+def validate_one_epoch(
+    model: torch.nn.Module,
+    validator: torch.utils.data.DataLoader,
+    verbose: bool = True,
+    *,
+    position: int = 0
+) -> float: # epoch loss
+    """
+    Evaluates one epoch of a (train, early-stopping validation) set.
+    """
+    if len(validator) == 0:
+        raise ValueError("need >0 validation examples")
+
+    model.eval()
+    loss_total = 0.0
+    example_total = 0.0
+    device = next(model.parameters()).device
+
+    progress = tqdm(
+        validator,
+        desc="Validating epoch",
+        unit=" batches",
+        position=position,
+        disable=not verbose
+    )
+    with torch.no_grad():
+        for batch in progress:
+            batch = {
+                name: tensor.to(device)
+                for name, tensor in batch.items()
+            }
+
+            forward = model(batch["sequence"])
+            loss = calculate_betabinom_loss(
+                batch["k"],
+                batch["n"],
+                forward.get("pi"),
+                forward["mu"],
+                forward["phi"]
+            )
+            if not torch.isfinite(loss).item():
+                raise FloatingPointError(
+                    f"Non-finite validation loss: {loss.item()}"
+                )
+
+            batch_size = batch["sequence"].shape[0]
+            loss_total += loss.item() * batch_size
+            example_total += batch_size
+            progress.set_postfix(loss=f"{loss_total / example_total:.4f}")
+
+    return loss_total / example_total
+
+def train_one_epoch(
+    model: torch.nn.Module,
+    trainer: torch.utils.data.DataLoader,
+    parameters: EMERGeModelHyperparams,
+    optimizer: torch.optim.Optimizer,
+    verbose: bool = True,
+    *,
+    position: int = 0
+) -> float: # epoch loss
+    """
+    Trains one epoch of a (train, early-stopping validation) set.
+    """
+    if len(trainer) == 0:
+        raise ValueError("trainer needs >0 examples")
+
+    model.train()
+    loss_total = 0.0
+    loss_normalizer_total = 0.0
+    device = next(model.parameters()).device
+
+    progress = tqdm(
+        trainer,
+        desc="Training epoch",
+        unit=" batches",
+        position=position,
+        disable=not verbose
+    )
+
+    for step, batch in enumerate(progress, start=1):
+        batch = {
+            name: tensor.to(device)
+            for name, tensor in batch.items()
+        }
+
+        optimizer.zero_grad()
+        forward = model(batch["sequence"])
+
+        loss = calculate_betabinom_loss(
+            batch["k"],
+            batch["n"],
+            forward.get("pi"),
+            forward["mu"],
+            forward["phi"],
+            sample_weight=batch.get("loss_weight")
+        )
+        if not torch.isfinite(loss).item():
+            raise FloatingPointError(
+                f"Non-finite training loss at step {step}: {loss.item()}"
+            )
+
+        loss.backward()
+        check_finite_gradients(model)
+        optimizer.step()
+
+        loss_weight = batch.get("loss_weight")
+        loss_normalizer = (
+            loss_weight.sum().item()
+            if loss_weight is not None
+            else batch["sequence"].shape[0]
+        )
+        loss_total += loss.item() * loss_normalizer
+        loss_normalizer_total += loss_normalizer
+        progress.set_postfix(
+            loss=f"{loss_total / loss_normalizer_total:.4f}"
+        )
+
+        if (
+            parameters.max_batches is not None
+            and step >= parameters.max_batches
+        ):
+            break
+
+    return loss_total / loss_normalizer_total
+
+def train_one_fold(
+    data: EMERGeDataset,
+    model: torch.nn.Module,
+    ckpt_path: Path,
+    trainer: torch.utils.data.DataLoader,
+    validator: torch.utils.data.DataLoader,
+    optimizer: torch.optim.Optimizer,
+    parameters: EMERGeModelHyperparams,
+    verbose: bool = True,
+    *,
+    split_uid: str,
+    fold: int,
+    progress: int = 0
+) -> dict[str, Any]:
+    """
+    Fits one (train, early-stopping validation) set until convergence.
+    Returns (best state dict, training history, best epoch in a dict.
+    """
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+
+    best_val_loss = float("inf")
+    lame_epochs = 0
+    history = []
+
+    for epoch in range(1, parameters.max_epochs+1):
+        train_loss = train_one_epoch(
+            model,
+            trainer,
+            parameters,
+            optimizer,
+            verbose=verbose,
+            position=progress
+        )
+        val_loss = validate_one_epoch(
+            model,
+            validator,
+            verbose=verbose,
+            position=progress
+        )
+        phi = torch.nn.functional.softplus(model.phi_raw).item()
+        psi = 1 / (phi + 1) # overdispersion parameter
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "concentration": phi,
+            "overdispersion": psi
+        })
+
+        if val_loss < best_val_loss - parameters.min_delta:
+            best_val_loss = val_loss
+            best_state = deepcopy(model.state_dict())
+            best_epoch = epoch
+            lame_epochs = 0
+            save_ckpt(
+                path=ckpt_path,
+                model_state=best_state,
+                parameters=parameters,
+                history=history,
+                split_uid=split_uid,
+                fold=fold,
+                sequence_length=data.sequences.shape[1],
+                best_epoch=best_epoch
+            )
+        else:
+            lame_epochs += 1
+
+        if lame_epochs >= parameters.patience:
+            break
+
+    model.load_state_dict(best_state)
+    return {
+        "best_state": best_state,
+        "best_epoch": best_epoch,
+        "training_history": history,
+        "ckpt_path": ckpt_path
+    }
+
+def train_job(
+    data: EMERGeDataset,
+    split: Split,
+    parameters: EMERGeModelHyperparams,
+    ckpt_path: Path,
+    verbose: bool,
+    *,
+    split_uid: str,
+    fold: int
+) -> dict[str, Any]:
+    """
+    Constructs model, optimizers, and loaders for training. Used as a worker
+    by train(...).
+    """
+    set_seed(parameters.seed)
+    sequence_length = data.sequences.shape[1]
+
+    model = build_model(
+        parameters.model_spec, sequence_length
+    ).to(get_device())
+
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=parameters.learning_rate
+    )
+
+    trainer = make_loader(
+        data,
+        split.train_idx,
+        batch_size=parameters.train_batch_size,
+        shuffle=True,
+        alpha=parameters.alpha,
+        seed=parameters.seed
+    )
+
+    validator = make_loader(
+        data,
+        split.val_idx,
+        batch_size=parameters.val_batch_size
+    )
+
+    return train_one_fold(
+        data=data,
+        model=model,
+        ckpt_path=ckpt_path,
+        trainer=trainer,
+        validator=validator,
+        optimizer=optimizer,
+        parameters=parameters,
+        verbose=verbose,
+        split_uid=split_uid,
+        fold=fold,
+        progress=fold
+    )
+
+def train(
+    data: EMERGeDataset,
+    splits: list[Split],
+    parameters: EMERGeModelHyperparams,
+    max_workers: int = 1,
+    verbose: bool = True,
+) -> list[dict[str, Any]]: # list(model state dicts, training histories)
+    """
+    Fits arbitrary k folds of (train, early-stopping validation) sets in
+    parallel.
+    """
+    if not splits:
+        raise ValueError("no splits provided")
+
+    split_uid = get_splits_uid(data, splits)
+    save_splits(split_uid, splits)
+    run_uid = generate_uid(split_uid, asdict(parameters))
+
+    jobs = [
+        dict(
+            data=data,
+            split=split,
+            parameters=parameters,
+            ckpt_path=CKPT_DIR / run_uid / f"fold-{fold}.pt",
+            split_uid=split_uid,
+            fold=fold,
+            verbose=verbose
+        )
+        for fold, split in enumerate(splits)
+    ]
+
+    if max_workers == 1:
+        return [train_job(**job) for job in jobs]
+
+    with ProcessPoolExecutor(
+        max_workers=max_workers,
+        mp_context=get_context("spawn")
+    ) as executor:
+        futures = [
+            executor.submit(train_job, **job)
+            for job in jobs
+        ]
+        return [future.result() for future in futures]

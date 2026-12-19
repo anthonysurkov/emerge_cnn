@@ -1,199 +1,201 @@
+from dataclasses import dataclass
+
+import torch
 import pandas as pd
 import numpy as np
-import torch
-import random
-from collections.abc import Iterator
-from dataclasses import dataclass, field
-from pathlib import Path
-from sklearn.model_selection import train_test_split
-from sklearn.model_selection import StratifiedKFold
+import numpy.typing as npt
+from sklearn.model_selection import train_test_split, StratifiedKFold
 
-from .paths import DATA_DIR
-
-
-SEED = 42
-SPLITS_SEED = 42
-NT_MAP = {"A": 0, "C": 1, "G": 2, "U": 3, "T": 3}
-
-EDITING_STRATUM_UPPER_BOUNDS = (0.0, 0.02, 0.10, 0.40, 0.64)
-
-
-class EmergeDataset(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        df: pd.DataFrame,
-        loss_weights: pd.Series | np.ndarray | None = None
-    ):
-        self.df = df.reset_index(drop=True)
-        self.loss_weights = None
-        if loss_weights is not None:
-            weights = np.asarray(loss_weights, dtype=np.float32)
-            if weights.ndim != 1 or len(weights) != len(self.df):
-                raise ValueError(
-                    "loss_weights must be one-dimensional and match df length"
-                )
-            if not np.isfinite(weights).all() or (weights < 0).any():
-                raise ValueError(
-                    "loss_weights must contain finite, nonnegative values"
-                )
-            self.loss_weights = weights
-
-    def __len__(self):
-        return len(self.df)
-
-    def __getitem__(self, index):
-        row = self.df.iloc[index]
-        sequence = torch.tensor(
-            [NT_MAP[char] for char in row["5to3"]],
-            dtype=torch.long
-        )
-        n = torch.tensor(row["n"], dtype=torch.float32)
-        k = torch.tensor(row["k"], dtype=torch.float32)
-        mle = torch.tensor(row["mle"], dtype=torch.float32)
-
-        item = {"sequence": sequence, "n": n, "k": k, "mle": mle}
-        if self.loss_weights is not None:
-            item["loss_weight"] = torch.tensor(
-                self.loss_weights[index],
-                dtype=torch.float32
-            )
-        return item
+from .config import nt_map
 
 
 @dataclass
-class EmergeCNNPaths:
-    screen_name: str
+class Split:
+    train_idx: npt.NDArray[np.int64]
+    val_idx: npt.NDArray[np.int64]
+    test_idx: npt.NDArray[np.int64]
 
-    data_dir: Path = DATA_DIR
-    screen_path: Path = field(init=False)
-    train_path: Path = field(init=False)
-    val_path: Path = field(init=False)
-    test_path: Path = field(init=False)
 
-    def __post_init__(self) -> None:
-        self.data_dir = Path(self.data_dir)
+class EMERGeDataset(torch.utils.data.Dataset):
+    """
+    Coordinates EMERGe data handles for all downstream splitting and training
+    functions.
+    """
+    def __init__(
+        self,
+        df: pd.DataFrame,
+    ) -> None:
+        self.validate_df(df)
+        self.df = df.reset_index(drop=True)
 
-        self.screen_path = self.data_dir / f"{self.screen_name}.csv"
-        self.train_path = self.data_dir / f"{self.screen_name}_train_idx.csv"
-        self.val_path = self.data_dir / f"{self.screen_name}_val_idx.csv"
-        self.test_path = self.data_dir / f"{self.screen_name}_test_idx.csv"
+        self.sequences = torch.tensor(
+            [[nt_map[nt] for nt in seq] for seq in self.df["5to3"]],
+            dtype=torch.long
+        )
+        self.n = torch.from_numpy(self.df["n"].to_numpy(dtype=np.float32))
+        self.k = torch.from_numpy(self.df["k"].to_numpy(dtype=np.float32))
+        self.mle = torch.from_numpy(self.df["mle"].to_numpy(dtype=np.float32))
 
-        if not self.screen_path.is_file():
-            raise FileNotFoundError(
-                f"Screen file does not exist: {self.screen_path}"
+    def validate_df(self, df: pd.DataFrame) -> None:
+        """Validates EMERGe observations and guide sequences."""
+        required = ["5to3", "n", "k", "mle"]
+        missing = set(required) - set(df.columns)
+
+        if missing:
+            raise ValueError(f"Missing required columns: {sorted(missing)}")
+        if df.empty:
+            raise ValueError("Dataset cannot be empty")
+        if df[required].isna().any().any():
+            raise ValueError("Dataset contains missing values")
+        for column in ("n", "k", "mle"):
+            if not pd.api.types.is_numeric_dtype(df[column]):
+                raise ValueError(f"{column} must be numeric")
+            if not np.isfinite(df[column]).all():
+                raise ValueError(f"{column} contains non-finite values")
+        if (df["n"] <= 0).any():
+            raise ValueError("n must be positive")
+        if ((df["k"] < 0) | (df["k"] > df["n"])).any():
+            raise ValueError("k must satisfy 0 <= k <= n")
+        for column in ("n", "k"):
+            if (df[column] % 1 != 0).any():
+                raise ValueError(f"{column} must contain integer counts")
+        if not df["mle"].between(0, 1).all():
+            raise ValueError("mle must be between 0 and 1")
+        valid_sequences = df["5to3"].map(
+            lambda seq: isinstance(seq, str)
+            and bool(seq)
+            and set(seq).issubset(nt_map)
+        )
+        if not valid_sequences.all():
+            raise ValueError("Dataset contains invalid sequences")
+        if df["5to3"].str.len().nunique() != 1:
+            raise ValueError("All sequences must have equal length")
+
+    def __len__(self):
+        """Return dataset length."""
+        return len(self.df)
+
+    def __getitem__(self, index):
+        """Returns one torch item from the dataset, at the specified index."""
+        return {
+            "row_idx": torch.tensor(index, dtype=torch.long),
+            "sequence": self.sequences[index],
+            "n": self.n[index],
+            "k": self.k[index],
+            "mle": self.mle[index],
+        }
+
+def make_loader(
+    data: EMERGeDataset,
+    indices: npt.NDArray[np.int64],
+    batch_size: int,
+    shuffle: bool = False,
+    alpha: float | None = None,
+    seed: int = 42
+) -> torch.utils.data.DataLoader:
+    subset = torch.utils.data.Subset(data, indices.tolist())
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+
+    weights = None
+    if alpha is not None:
+        weights = torch.ones(len(data))
+        weights[indices] = torch.from_numpy(
+            frequency_tempered_weights(
+                data.df["mle"].iloc[indices], alpha=alpha
             )
+        )
 
+    def _collate(items):
+        batch = torch.utils.data.default_collate(items)
+        if weights is not None:
+            batch["loss_weight"] = weights[batch["row_idx"]]
+        return batch
 
-def set_seed(seed: int = 42) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-def splits_exist(paths: EmergeCNNPaths) -> bool:
-    return (
-        paths.train_path.is_file()
-        and paths.test_path.is_file()
-        and paths.val_path.is_file()
+    return torch.utils.data.DataLoader(
+        subset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=generator,
+        collate_fn=_collate
     )
 
 def make_splits(
-    df: pd.DataFrame,
-    paths: EmergeCNNPaths,
-    splits_seed: int = SPLITS_SEED,
-    force_regenerate: bool = False
-) -> None:
-    if splits_exist(paths) and not force_regenerate:
-        return
+    data: EMERGeDataset,
+    seed: int = 42,
+    eval_size: float = 0.20
+) -> Split:
+    """Constructs one stratified train/validation/test split."""
+    indices = np.arange(len(data), dtype=np.int64)
+    strata = editing_strata(data.df["mle"])
 
-    def split_df(df: pd.DataFrame) -> tuple[pd.Index, pd.Index, pd.Index]:
-        train, remain = train_test_split(
-            df,
-            test_size=0.2,
-            stratify=editing_strata(df["mle"]),
-            random_state=splits_seed
-        )
-        test, val = train_test_split(
-            remain,
-            test_size=0.5,
-            stratify=editing_strata(remain["mle"]),
-            random_state=splits_seed
-        )
-        return train.index, val.index, test.index
-
-    nonzero = split_df(df[df["k"] > 0])
-    zero = split_df(df[df["k"] == 0])
-    train_idx = nonzero[0].append(zero[0])
-    val_idx = nonzero[1].append(zero[1])
-    test_idx = nonzero[2].append(zero[2])
-
-    rng = np.random.default_rng(splits_seed)
-    train_idx = pd.Index(rng.permutation(train_idx))
-    val_idx = pd.Index(rng.permutation(val_idx))
-    test_idx = pd.Index(rng.permutation(test_idx))
-
-    assert len(set(train_idx) & set(val_idx)) == 0
-    assert len(set(train_idx) & set(test_idx)) == 0
-    assert len(set(val_idx) & set(test_idx)) == 0
-    assert len(train_idx) + len(val_idx) + len(test_idx) == len(df)
-
-    pd.Series(train_idx, name="idx").to_csv(paths.train_path, index=False)
-    pd.Series(val_idx, name="idx").to_csv(paths.val_path, index=False)
-    pd.Series(test_idx, name="idx").to_csv(paths.test_path, index=False)
-
-def load_split_indices(
-    paths: EmergeCNNPaths,
-    *,
-    frame: pd.DataFrame | None = None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return fixed train, validation, and test positions in the original screen CSV."""
-    if not splits_exist(paths):
-        if frame is None:
-            frame = pd.read_csv(paths.screen_path, usecols=["k", "mle"])
-        make_splits(frame, paths)
-
-    train_index, val_index, test_index = (
-        pd.read_csv(path, usecols=["idx"])["idx"].to_numpy()
-        for path in (paths.train_path, paths.val_path, paths.test_path)
+    train, remain = train_test_split(
+        indices,
+        test_size=eval_size,
+        stratify=strata,
+        random_state=seed
     )
-    return train_index, val_index, test_index
 
-def load_train_val(
-    paths: EmergeCNNPaths,
+    test, val = train_test_split(
+        remain,
+        test_size=0.5,
+        stratify=strata[remain],
+        random_state=seed
+    )
+
+    return Split(train, val, test)
+
+def make_stratified_kfolds(
+    data: EMERGeDataset,
     seed: int = 42,
-    force_regenerate: bool = False
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    df = pd.read_csv(paths.screen_path, usecols=["5to3", "n", "k", "mle"])
-    if not splits_exist(paths) or force_regenerate:
-        make_splits(df, paths, splits_seed=seed, force_regenerate=force_regenerate)
+    val_size: float = 0.10,
+    n_splits: int = 10
+) -> list[Split]:
+    """
+    Constructs stratified outer test folds with independent inner
+    early-stopping validation partitions.
+    """
+    indices = np.arange(len(data), dtype=np.int64)
+    strata = editing_strata(data.df["mle"])
 
-    train_idx = pd.read_csv(paths.train_path)["idx"]
-    train_df = df.loc[train_idx]
-    val_idx = pd.read_csv(paths.val_path)["idx"]
-    val_df = df.loc[val_idx]
-    return train_df, val_df
+    if n_splits < 2:
+        raise ValueError("n_splits must be at least 2")
+    if not 0 < val_size < 1 - 1 / n_splits:
+        raise ValueError("Invalid validation fraction")
+    _, counts = np.unique(strata, return_counts=True)
+    if counts.min() < n_splits:
+        raise ValueError("Insufficient examples per stratum")
 
-def load_test(
-    paths: EmergeCNNPaths,
-    seed: int = 42,
-    force_regenerate: bool = False
-) -> pd.DataFrame:
-    df = pd.read_csv(paths.screen_path, usecols=["5to3", "n", "k", "mle"])
-    if not splits_exist(paths) or force_regenerate:
-        make_splits(
-            df,
-            paths,
-            splits_seed=seed,
-            force_regenerate=force_regenerate
+    kfold = StratifiedKFold(
+        n_splits=n_splits,
+        shuffle=True,
+        random_state=seed
+    )
+
+    splits = []
+    n_val = int(np.ceil(val_size * len(data)))
+
+    for remain, test in kfold.split(indices, strata):
+        train, val = train_test_split(
+            remain,
+            test_size=n_val,
+            stratify=strata[remain],
+            random_state=seed
         )
 
-    test_idx = pd.read_csv(paths.test_path)["idx"]
-    test_df = df.loc[test_idx]
-    return test_df
+        splits.append(Split(train, val, test))
 
-def editing_strata(mle: pd.Series | np.ndarray) -> np.ndarray:
+    return splits
+
+def editing_strata(
+    mle: pd.Series | np.ndarray,
+    upper_bounds = (0.0, 0.02, 0.10, 0.40, 0.64)
+) -> np.ndarray:
+    """
+    Assigns observed editing fractions to discrete strata defined by inclusive
+    upper bounds. Returns integer stratum labels for stratified splitting and
+    frequency-based weighting, with exact zeros assigned to a separate stratum.
+    """
     values = np.asarray(mle, dtype=np.float64)
     if values.ndim != 1:
         raise ValueError("mle must be one-dimensional")
@@ -203,77 +205,37 @@ def editing_strata(mle: pd.Series | np.ndarray) -> np.ndarray:
         raise ValueError("mle values must be between 0 and 1")
 
     return np.searchsorted(
-        EDITING_STRATUM_UPPER_BOUNDS,
+        upper_bounds,
         values,
         side="left"
     )
 
 def frequency_tempered_weights(
     mle: pd.Series | np.ndarray,
-    power: float = 0.25
+    upper_bounds = (0.0, 0.02, 0.10, 0.40, 0.64),
+    alpha: float = 0.25
 ) -> np.ndarray:
-    if not 0 <= power <= 1:
-        raise ValueError("power must be between 0 and 1")
+    """
+    Computes loss weights proportional to the frequency of its
+    editing-rate stratum raised to -alpha.
+    Alpha=0 gives uniform weighting, while alpha=1 gives inverse-frequency
+    weighting.
+    Should be computed exclusively on the training partition.
+    """
+    if not 0 <= alpha <= 1:
+        raise ValueError("alpha must be between 0 and 1")
+    if alpha == 0:
+        return np.ones(len(mle), dtype=np.float32)
 
-    strata = editing_strata(mle)
+    strata = editing_strata(mle, upper_bounds)
     if len(strata) == 0:
         return np.empty(0, dtype=np.float32)
 
     counts = np.bincount(
         strata,
-        minlength=len(EDITING_STRATUM_UPPER_BOUNDS) + 1
+        minlength=len(upper_bounds) + 1
     )
-    weights = counts[strata].astype(np.float64) ** (-power)
+    weights = counts[strata].astype(np.float64) ** (-alpha)
     weights /= weights.mean()
+
     return weights.astype(np.float32)
-
-def _load_stratified_fold_indices(
-    paths: EmergeCNNPaths,
-    n_splits: int,
-    splits_seed: int = SPLITS_SEED
-) -> tuple[pd.DataFrame, Iterator[tuple[np.ndarray, np.ndarray]]]:
-    df = pd.read_csv(paths.screen_path, usecols=["5to3", "n", "k", "mle"])
-    splitter = StratifiedKFold(
-        n_splits=n_splits,
-        shuffle=True,
-        random_state=splits_seed
-    )
-    return df, splitter.split(df, editing_strata(df["mle"]))
-
-def load_stratified_kfolds(
-    paths: EmergeCNNPaths,
-    n_splits: int,
-    splits_seed: int = SPLITS_SEED
-) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
-    df, fold_indices = _load_stratified_fold_indices(
-        paths=paths,
-        n_splits=n_splits,
-        splits_seed=splits_seed
-    )
-    return [
-        (df.iloc[train_idx], df.iloc[val_idx])
-        for train_idx, val_idx in fold_indices
-    ]
-
-def load_stratified_kfold(
-    paths: EmergeCNNPaths,
-    fold_number: int,
-    n_splits: int,
-    splits_seed: int = SPLITS_SEED
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    if not 1 <= fold_number <= n_splits:
-        raise ValueError("fold_number must be between 1 and n_splits")
-
-    df, fold_indices = _load_stratified_fold_indices(
-        paths=paths,
-        n_splits=n_splits,
-        splits_seed=splits_seed
-    )
-    for current_fold, (train_idx, val_idx) in enumerate(
-        fold_indices,
-        start=1
-    ):
-        if current_fold == fold_number:
-            return df.iloc[train_idx], df.iloc[val_idx]
-
-    raise RuntimeError(f"failed to construct fold {fold_number}")
