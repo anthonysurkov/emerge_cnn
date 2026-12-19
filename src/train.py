@@ -1,3 +1,10 @@
+"""
+Training.
+Coordinates EMERGe CNN training, including batchwise optimization,
+early stopping, checkpointing, and parallel execution of independent
+training folds.
+"""
+
 from pathlib import Path
 from typing import Any
 from copy import deepcopy
@@ -24,17 +31,14 @@ from .config import EMERGeModelHyperparams
 
 
 def check_finite_gradients(model: torch.nn.Module) -> None:
-    bad_params = []
-    for name, param in model.named_parameters():
-        if param.grad is None:
-            continue
-        if not torch.isfinite(param.grad).all().item():
-            bad_params.append(name)
-    if bad_params:
-        names = ", ".join(bad_params)
-        raise FloatingPointError(
-            f"Non-finite gradients detected in: {names}"
-        )
+    """Raises an exception if any computed gradients are non-finite."""
+    checks = [
+        torch.isfinite(param.grad).all()
+        for param in model.parameters()
+        if param.grad is not None
+    ]
+    if checks and not torch.stack(checks).all().item():
+        raise FloatingPointError("Non-finite gradients detected")
 
 def validate_one_epoch(
     model: torch.nn.Module,
@@ -44,7 +48,9 @@ def validate_one_epoch(
     position: int = 0
 ) -> float: # epoch loss
     """
-    Evaluates one epoch of a (train, early-stopping validation) set.
+    Computes the mean unweighted negative log-likelihood over the
+    early-stopping validation partition.
+    Model is in eval mode.
     """
     if len(validator) == 0:
         raise ValueError("need >0 validation examples")
@@ -74,7 +80,8 @@ def validate_one_epoch(
                 batch["n"],
                 forward.get("pi"),
                 forward["mu"],
-                forward["phi"]
+                forward["phi"],
+                log_binom=batch["log_binom"]
             )
             if not torch.isfinite(loss).item():
                 raise FloatingPointError(
@@ -98,7 +105,10 @@ def train_one_epoch(
     position: int = 0
 ) -> float: # epoch loss
     """
-    Trains one epoch of a (train, early-stopping validation) set.
+    Performs one epoch of gradient-based optimization using beta-binomial
+    negative log-likelihood, optionally weighted by editing-stratum
+    frequency.
+    Returns the aggregate training loss across processed batches.
     """
     if len(trainer) == 0:
         raise ValueError("trainer needs >0 examples")
@@ -131,7 +141,8 @@ def train_one_epoch(
             forward.get("pi"),
             forward["mu"],
             forward["phi"],
-            sample_weight=batch.get("loss_weight")
+            sample_weight=batch.get("loss_weight"),
+            log_binom=batch["log_binom"]
         )
         if not torch.isfinite(loss).item():
             raise FloatingPointError(
@@ -177,8 +188,13 @@ def train_one_fold(
     progress: int = 0
 ) -> dict[str, Any]:
     """
-    Fits one (train, early-stopping validation) set until convergence.
-    Returns (best state dict, training history, best epoch in a dict.
+    Fits a model on one training partition with early stopping based on
+    validation loss (governed by patience parameter).
+    Checkpoints model parameters whenever validation loss improves by the
+    specified minimum delta.
+
+    Restores and returns the best model state and returns the selected epoch,
+    complete training history, and checkpoint path.
     """
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -235,7 +251,6 @@ def train_one_fold(
 
     model.load_state_dict(best_state)
     return {
-        "best_state": best_state,
         "best_epoch": best_epoch,
         "training_history": history,
         "ckpt_path": ckpt_path
@@ -252,8 +267,8 @@ def train_job(
     fold: int
 ) -> dict[str, Any]:
     """
-    Constructs model, optimizers, and loaders for training. Used as a worker
-    by train(...).
+    Initializes a model, optimizer, and partition-specific DataLoaders
+    for an independent training fold. Serves as a worker for train().
     """
     set_seed(parameters.seed)
     sequence_length = data.sequences.shape[1]
@@ -304,8 +319,12 @@ def train(
     verbose: bool = True,
 ) -> list[dict[str, Any]]: # list(model state dicts, training histories)
     """
-    Fits arbitrary k folds of (train, early-stopping validation) sets in
-    parallel.
+    Coordinates training across one or more supplied data splits,
+    either sequentially or using parallel worker processes (max_workers).
+
+    Persists split indices and assigns a deterministic run identifier
+    based on the dataset, splits, and hyperparameters. Returns training
+    results in fold order.
     """
     if not splits:
         raise ValueError("no splits provided")

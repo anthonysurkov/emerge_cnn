@@ -1,3 +1,8 @@
+"""
+Clustering.
+Motif discovery from held-out EMERGe CNN attributions, using TF-MoDISco.
+"""
+
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +21,11 @@ def cluster(
     verbose: bool = True
 ) -> Path:
     """
-    Discovers motifs from held-out DeepLIFT attributions.
-    Saves the native TF-MoDISco HDF5 and its source-row mapping.
+    Clusters attribution-enriched sequence windows into positive and
+    negative motifs using forward-only TF-MoDISco.
+    Saves motif patterns in HDF5 format alongside a mapping from attribution
+    indices to original dataset rows and fold identities.
+    Returns the HDF5 output path.
     """
     ohe = result.one_hot
     hyp = result.hypothetical

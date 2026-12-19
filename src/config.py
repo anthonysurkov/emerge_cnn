@@ -1,3 +1,9 @@
+"""
+Config.
+Defines nucleotide encoding conventions, CNN architecture
+specifications, and training hyperparameters for EMERGe models.
+"""
+
 from typing import Any
 
 from pathlib import Path
@@ -9,7 +15,10 @@ nt_map = {"A": 0, "C": 1, "G": 2, "T": 3, "U": 3}
 
 @dataclass
 class ModelSpec:
-    """Stores model hyperparameters."""
+    """
+    Specifies the CNN architecture and initial concentration
+    parameterization.
+    """
     preset_id: str
     conv_layers: tuple[tuple[int, int], ...] = ((32, 4), (128, 4))
     hidden_size: int = 32
@@ -22,9 +31,12 @@ class ModelSpec:
 
 @dataclass
 class EMERGeModelHyperparams:
-    """Holds hyperparameters for model composition and training."""
+    """
+    Defines model architecture (via ModelSpec), frequency-tempered loss
+    weighting, optimization settings, and early-stopping criteria.
+    """
     seed: int
-    alpha: float # governs inverse frequency weighting
+    alpha: float # governs weighting, weight \propto stratum_count**(-alpha)
 
     # Model
     model_spec: ModelSpec

@@ -1,3 +1,10 @@
+"""
+Attribution.
+DeepLIFT-based interpretation of EMERGe CNN predictions. Computes
+and pools nucleotide-level attributions across held-out dataset
+partitions for downstream motif discovery and visualization.
+"""
+
 from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Sequence
@@ -14,6 +21,10 @@ from .utils import get_device
 
 
 class AttrModel(torch.nn.Module):
+    """
+    Wraps an EMERGe CNN for gradient-based attribution. Bypasses the
+    integer-to-one-hot encoder to accept continuous nucleotide features.
+    """
     def __init__(self, cnn: EMERGeConvModel, output_name: str):
         super().__init__()
         self.model = cnn
@@ -44,7 +55,14 @@ def hypothetical_contributions(
     inputs: tuple[torch.Tensor, ...],
     baselines: tuple[torch.Tensor, ...]
 ) -> tuple[torch.Tensor, ...]:
-    del inputs
+    """
+    Computes hypothetical contribution scores for each possible
+    nucleotide at each position relative to the reference distribution,
+    using DeepLIFT multipliers obtained from observed sequences.
+    The reference distribution assigns equal probability (0.25) to
+    each nucleotide.
+    """
+    del inputs # inputs needed by Captum in fxn signature, but we don't use them
 
     hyp = []
     for multiplier, baseline in zip(multipliers, baselines):
@@ -63,6 +81,12 @@ def _check_deeplift_convergence(
     hyp_contribs: torch.Tensor,
     atol: float = 1e-5
 ) -> None:
+    """
+    Verifies DeepLIFT completeness by comparing summed contributions against
+    the difference between model predictions for the sequence and its baseline.
+    Raises RuntimeError if the absolute convergence delta is non-finite or
+    exceeds the tolerance.
+    """
     # Captum cannot compute a meaningful completeness delta by summing all four
     # hypothetical-base scores. Select the observed base at each position first,
     # matching the contribution scores that TF-MoDISco constructs internally.
@@ -94,7 +118,6 @@ def get_deeplift_scores(
     Computes one-hot representations and hypothetical DeepLIFT
     contributions to predicted editing efficiency against a uniform
     nucleotide baseline.
-
     Returns tensors of shape (N, L, 4).
     """
     model.eval()
@@ -137,6 +160,10 @@ def attribute(
     checkpoint_paths: Sequence[Path],
     batch_size: int = 1024
 ) -> AttrResult:
+    """
+    Computes and pools DeepLIFT attributions across held-out test
+    partitions associated with the supplied checkpoints.
+    """
     splits = load_ckpt_splits(checkpoint_paths)
     split_uid = get_splits_uid(data, splits)
 
@@ -199,3 +226,13 @@ def attribute(
         one_hot=ohe[attributed].numpy(),
         hypothetical=hyp_contribs[attributed].numpy()
     )
+
+def load_attributions(path: Path) -> AttrResult:
+    """Reconstructs a cached AttrResult from a compressed NumPy archive."""
+    with np.load(path, allow_pickle=False) as archive:
+        return AttrResult(
+            row_idx=archive["row_idx"],
+            fold_idx=archive["fold_idx"],
+            one_hot=archive["one_hot"],
+            hypothetical=archive["hypothetical"]
+        )

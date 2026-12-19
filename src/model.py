@@ -1,3 +1,8 @@
+"""
+Model blocks.
+Defines the EMERGe CNN architecture and its constituent model blocks.
+"""
+
 from typing import Any
 from dataclasses import dataclass, asdict
 from collections.abc import Sequence
@@ -70,6 +75,7 @@ class ConvStack(torch.nn.Module):
         self.out_channels = current_channels
 
     def output_length(self, input_length: int) -> int:
+        """Computes the sequence length after all convolutional layers."""
         length = input_length
         for conv in self.convolutions:
             kernel_size = conv.kernel_size[0]
@@ -91,9 +97,11 @@ class ConvStack(torch.nn.Module):
         return length
 
     def output_size(self, input_length: int) -> int:
+        """Computes the dim of the flattened convolutional features."""
         return self.out_channels * self.output_length(input_length)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Applies successive convolutions and ReLU activations, then flattens."""
         outputs = inputs
 
         for convolution, activation in zip(
@@ -125,6 +133,7 @@ class OneHead(torch.nn.Module):
         self.activation = torch.nn.Sigmoid()
 
     def forward(self, filters: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Predicts the mean editing fraction from convolutional features."""
         hidden = self.hidden(filters)
         mu = self.activation(self.head(hidden)).squeeze(-1)
         return {"mu": mu}
@@ -132,10 +141,11 @@ class OneHead(torch.nn.Module):
 
 class EMERGeConvModel(torch.nn.Module):
     """
-    Composes and defines model architecture for EMERGe CNN-based model.
-    __init__ exposes variable model blocks for back-compatibility with
-    architecture search. Historical model block choices are available in
-    the archive directory.
+    Composes a nucleotide encoder, convolutional feature extractor, and
+    prediction head with a globally learned beta-binomial concentration
+    parameter.
+    Modular construction accommodates alternative architectures,
+    including those explored during the archived architecture search.
     """
     def __init__(
         self,
@@ -154,7 +164,11 @@ class EMERGeConvModel(torch.nn.Module):
         )
 
     def forward(self, sequences: torch.Tensor) -> dict[str, torch.Tensor]: # phi
-        """Forward pass for EMERGeConvModel."""
+        """
+        Predicts sequence-dependent mean editing fractions (mu) and returns
+        the shared concentration parameter (phi), constrained to be positive
+        through a softplus transformation.
+        """
         encoder_out = self.encoder_block(sequences)
         convs_out = self.conv_block(encoder_out)
         out = self.heads_block(convs_out)
@@ -181,10 +195,9 @@ def configure_model(
 
 def build_model(spec: ModelSpec, sequence_length: int) -> EMERGeConvModel:
     """
-    Constructs one EMERGeConvModel (torch.nn.Module), specified to the
-    archictecture settled on following an architecture search:
-    one-hot encoding --> two-layer CNN --> neural network --> edited fraction
-    `mu`.
+    Constructs an EMERGeConvModel from the supplied architecture
+    specification and input sequence length. The default architecture
+    reflects the configuration selected during architecture search.
     """
     conv = ConvStack(
         in_channels=max(nt_map.values())+1,

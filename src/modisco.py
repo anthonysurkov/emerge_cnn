@@ -43,7 +43,6 @@ def _sparse_row_dot(data, indices, indptr, row_a, row_b):
 
     return dot
 
-
 @njit(parallel=True)
 def _nearest_forward_neighbors(data, indices, indptr, n_neighbors):
     """Find top neighbors using only forward-forward sparse dot products."""
@@ -67,7 +66,6 @@ def _nearest_forward_neighbors(data, indices, indptr, n_neighbors):
         similarities[row_a] = row_similarities[order]
 
     return similarities, neighbors
-
 
 def cosine_similarity_from_seqlets_forward(
     seqlets,
@@ -105,7 +103,6 @@ def cosine_similarity_from_seqlets_forward(
         k
     )
 
-
 def jaccard_from_seqlets_forward(
     seqlets,
     min_overlap,
@@ -138,7 +135,6 @@ def jaccard_from_seqlets_forward(
         return_sparse=True
     )
 
-
 def align_patterns_forward(
     parent_pattern,
     child_pattern,
@@ -167,7 +163,6 @@ def align_patterns_forward(
 
     return int(best_offset), False, best_score
 
-
 @contextmanager
 def _forward_only_algorithms() -> Iterator[None]:
     """Temporarily install forward-only algorithms in modisco-lite."""
@@ -189,7 +184,6 @@ def _forward_only_algorithms() -> Iterator[None]:
             affinitymat.jaccard_from_seqlets = original_jaccard
             aggregator._align_patterns = original_aligner
 
-
 def _reject_reverse_complements(patterns) -> None:
     if patterns is None:
         return
@@ -205,7 +199,6 @@ def _reject_reverse_complements(patterns) -> None:
             "Forward-only TF-MoDISco produced "
             f"{len(reverse_seqlets)} reverse-complemented seqlets"
         )
-
 
 def tfmodisco_forward_only(*args, **kwargs):
     """Run TF-MoDISco without reverse-complement matching or alignment."""

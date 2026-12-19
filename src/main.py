@@ -1,3 +1,14 @@
+"""
+Main.
+Command-line entry point for the EMERGe CNN analysis pipeline.
+
+Coordinates dataset partitioning, model training, held-out evaluation,
+DeepLIFT attribution, and TF-MoDISco motif discovery.
+
+Supports single-split and k-fold analyses, checkpoint reuse, and selective
+execution of analysis stages.
+"""
+
 import sys
 import argparse
 import json
@@ -41,6 +52,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--through", choices=("train", "eval", "attr", "clust"),
         default="eval", help="Last analysis stage to execute (default: eval)"
     )
+    parser.add_argument("--reuse-attr", action="store_true")
     args = parser.parse_args(argv)
 
     data = EMERGeDataset(pd.read_csv(args.csv))
@@ -97,9 +109,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.through == "eval":
         return
 
-    result = attribute(data, checkpoint_paths)
+    attr_path = outdir / "attributions.npz"
+    if args.reuse_attr:
+        result = load_attributions(attr_path)
+    else:
+        result = attribute(data, checkpoint_paths)
     np.savez_compressed(
-        outdir / "attributions.npz",
+        attr_path,
         row_idx=result.row_idx,
         fold_idx=result.fold_idx,
         one_hot=result.one_hot,

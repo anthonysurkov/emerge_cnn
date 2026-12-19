@@ -1,3 +1,8 @@
+"""
+Utilities for computational device selection and random seed
+initialization across the EMERGe analysis pipeline.
+"""
+
 import random
 import os
 
@@ -6,10 +11,10 @@ import numpy as np
 
 
 def get_device() -> torch.device:
-    override = os.environ.get("CNN_DEVICE")
-    if override:
-        return torch.device(override)
-
+    """
+    Selects the computational device, prioritizing CUDA, MPS, and CPU
+    in that order.
+    """
     return torch.device(
         "cuda" if torch.cuda.is_available()
         else "mps" if torch.backends.mps.is_available()
@@ -17,6 +22,10 @@ def get_device() -> torch.device:
     )
 
 def set_seed(seed: int = 42) -> None:
+    """
+    Initializes Python, NumPy, and PyTorch random number generators
+    to improve reproducibility across training runs.
+    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)

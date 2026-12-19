@@ -1,3 +1,5 @@
+"""Path manager for source code. Relies on config.yaml in project root."""
+
 from pathlib import Path
 import yaml
 

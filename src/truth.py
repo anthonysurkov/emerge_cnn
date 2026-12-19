@@ -1,3 +1,11 @@
+"""
+Truth.
+Handles EMERGe dataset validation, tensor preparation, stratified
+partitioning, and DataLoader construction.
+Implements frequency-tempered loss weighting to account for imbalances in
+observed editing fractions.
+"""
+
 from dataclasses import dataclass
 
 import torch
@@ -7,10 +15,12 @@ import numpy.typing as npt
 from sklearn.model_selection import train_test_split, StratifiedKFold
 
 from .config import nt_map
+from .losses import log_choose
 
 
 @dataclass
 class Split:
+    """Stores row indices for training, validation, and test partitions."""
     train_idx: npt.NDArray[np.int64]
     val_idx: npt.NDArray[np.int64]
     test_idx: npt.NDArray[np.int64]
@@ -18,8 +28,9 @@ class Split:
 
 class EMERGeDataset(torch.utils.data.Dataset):
     """
-    Coordinates EMERGe data handles for all downstream splitting and training
-    functions.
+    Represents an EMERGe screen as a PyTorch-compatible dataset.
+    Validates observations, integer-encodes nucleotide sequences, and
+    precomputes tensors required for beta-binomial loss calculations.
     """
     def __init__(
         self,
@@ -36,8 +47,14 @@ class EMERGeDataset(torch.utils.data.Dataset):
         self.k = torch.from_numpy(self.df["k"].to_numpy(dtype=np.float32))
         self.mle = torch.from_numpy(self.df["mle"].to_numpy(dtype=np.float32))
 
+        # precomputed for more efficient loss calculations
+        self.log_binom = log_choose(self.n, self.k)
+
     def validate_df(self, df: pd.DataFrame) -> None:
-        """Validates EMERGe observations and guide sequences."""
+        """
+        Validates required columns, read counts, editing fractions, nucleotide
+        identities, and sequence length consistency.
+        """
         required = ["5to3", "n", "k", "mle"]
         missing = set(required) - set(df.columns)
 
@@ -83,6 +100,7 @@ class EMERGeDataset(torch.utils.data.Dataset):
             "n": self.n[index],
             "k": self.k[index],
             "mle": self.mle[index],
+            "log_binom": self.log_binom[index]
         }
 
 def make_loader(
@@ -93,6 +111,10 @@ def make_loader(
     alpha: float | None = None,
     seed: int = 42
 ) -> torch.utils.data.DataLoader:
+    """
+    Constructs a DataLoader over a specified dataset partition with
+    optional reproducible shuffling and frequency-tempered loss weights.
+    """
     subset = torch.utils.data.Subset(data, indices.tolist())
     generator = torch.Generator()
     generator.manual_seed(seed)
@@ -125,7 +147,9 @@ def make_splits(
     seed: int = 42,
     eval_size: float = 0.20
 ) -> Split:
-    """Constructs one stratified train/validation/test split."""
+    """
+    Constructs a stratified training, validation, and test partition.
+    """
     indices = np.arange(len(data), dtype=np.int64)
     strata = editing_strata(data.df["mle"])
 
@@ -152,8 +176,11 @@ def make_stratified_kfolds(
     n_splits: int = 10
 ) -> list[Split]:
     """
-    Constructs stratified outer test folds with independent inner
-    early-stopping validation partitions.
+    Constructs stratified outer test folds, each with a separate inner
+    early-stopping validation partition. The validation fraction is
+    defined relative to the full dataset.
+
+    Every observation occurs in exactly one held-out test partition.
     """
     indices = np.arange(len(data), dtype=np.int64)
     strata = editing_strata(data.df["mle"])
@@ -216,11 +243,12 @@ def frequency_tempered_weights(
     alpha: float = 0.25
 ) -> np.ndarray:
     """
-    Computes loss weights proportional to the frequency of its
-    editing-rate stratum raised to -alpha.
-    Alpha=0 gives uniform weighting, while alpha=1 gives inverse-frequency
-    weighting.
-    Should be computed exclusively on the training partition.
+    Computes per-observation loss weights proportional to the population
+    of the corresponding editing stratum raised to -alpha, normalized
+    to unit mean.
+
+    Alpha=0 gives uniform weighting; alpha=1 gives inverse-frequency
+    weighting. Weights should be computed exclusively on training data.
     """
     if not 0 <= alpha <= 1:
         raise ValueError("alpha must be between 0 and 1")

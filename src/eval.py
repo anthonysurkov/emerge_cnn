@@ -1,3 +1,9 @@
+"""
+Evaluation.
+Evaluates EMERGe CNN predictions on held-out dataset partitions
+and computes pooled regression performance metrics.
+"""
+
 from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Sequence
@@ -24,6 +30,11 @@ def predict(
     model: EMERGeConvModel,
     tester: torch.utils.data.DataLoader
 ) -> pd.DataFrame:
+    """
+    Generates predictions for a supplied DataLoader.
+    Returns observed read counts, editing fractions, predicted mean editing
+    fractions, and original dataset row indices.
+    """
     model.eval()
     device = next(model.parameters()).device
     predictions = []
@@ -43,12 +54,18 @@ def predict(
     return pd.concat(predictions, ignore_index=True)
 
 def save_predictions(predictions: pd.DataFrame, path: Path) -> None:
+    """Persists model preds and their corresponding observations as CSV."""
     predictions.to_csv(path, index=False)
 
 def load_predictions(path: Path) -> pd.DataFrame:
+    """Loads previously saved model predictions."""
     return pd.read_csv(path)
 
 def metrics(predictions: pd.DataFrame) -> ModelMetrics:
+    """
+    Computes unweighted and read-depth-weighted R² between observed
+    editing fractions and predicted mean editing fractions.
+    """
     return ModelMetrics(
         r2=r2_score(predictions["mle"], predictions["mu"]),
         r2_w=r2_score(
@@ -63,6 +80,10 @@ def evaluate(
     checkpoint_paths: Sequence[Path],
     batch_size: int = 4096
 ) -> tuple[pd.DataFrame, ModelMetrics]:
+    """
+    Evaluates each checkpoint on its corresponding held-out test
+    partition.
+    """
     splits = load_ckpt_splits(checkpoint_paths)
     split_uid = get_splits_uid(data, splits)
     device = get_device()
