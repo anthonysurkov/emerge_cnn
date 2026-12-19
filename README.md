@@ -11,7 +11,7 @@ used to identify sequence motifs associated with predicted editing efficiency.
 Clone the repository:
 ```bash
 git clone https://github.com/anthonysurkov/iEMERGe.git
-cd emerge_cnn
+cd iEMERGe
 ```
 
 ### 1.1 Conda

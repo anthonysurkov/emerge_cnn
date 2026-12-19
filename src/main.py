@@ -36,7 +36,7 @@ if not __package__:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="EMERGe CNN analysis")
+    parser = argparse.ArgumentParser(description="iEMERGe analysis")
     parser.add_argument("csv", type=Path, help="EMERGe screen CSV")
     parser.add_argument("--folds", type=int, default=1)
     parser.add_argument("--alpha", type=float, default=0.0)

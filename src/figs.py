@@ -1,7 +1,10 @@
-import matplotlib.pyplot as plt
-import numpy as np
+from pathlib import Path
+import argparse
 
-from .attr import AttrResult
+import numpy as np
+import matplotlib.pyplot as plt
+
+from .attr import AttrResult, load_attributions
 
 
 def plot_global_attr(result: AttrResult):
@@ -34,3 +37,18 @@ def plot_global_attr(result: AttrResult):
 
     fig.tight_layout()
     return fig
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Generate iEMERGe figures")
+    parser.add_argument("attributions", type=Path)
+    parser.add_argument("--outdir", type=Path)
+    args = parser.parse_args()
+
+    outdir = args.outdir or args.attributions.parent
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    result = load_attributions(args.attributions)
+
+    fig = plot_global_attr(result)
+    fig.savefig(outdir / "global_attr.png", dpi=300)
+    plt.close(fig)
